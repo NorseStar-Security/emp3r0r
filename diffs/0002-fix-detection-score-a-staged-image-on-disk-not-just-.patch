@@ -1,0 +1,253 @@
+From 6feef132478097133cdb314669091e7f68e69635 Mon Sep 17 00:00:00 2001
+From: omp <omp@localhost>
+Date: Tue, 8 Dec 2026 20:02:53 +1100
+Subject: [PATCH 2/2] fix(detection): score a staged image on disk, not just in
+ memory
+
+A loader that writes its stage to a payload-writable directory and maps it
+produced no file or image finding: isSystemImage matched `\windows\` for
+`Windows\Temp`, so the file and image events were classified baseline and
+the findings builder skipped them. A file-backed staging design therefore
+passed the gate on its memory findings alone while the artifact it dropped
+remained visible to file-monitoring EDR.
+
+Treat a path under Windows\Temp, Users, ProgramData, $Recycle.Bin or
+PerfLogs as writable when classifying file and image events, and keep the
+scanner's own ProgramData install as baseline.
+
+Price the drop: a PE written to a writable directory is a high file-write
+finding that names the file, so two staged artifacts stay two findings.
+A PE mapped from a writable directory is a high image load, since the
+load itself is the detection. A plain file touch stays medium.
+---
+ core/internal/cc/detection/telemetry.go       | 27 +++++-
+ core/internal/cc/detection/telemetry_model.go | 45 +++++++++-
+ core/internal/cc/detection/telemetry_test.go  | 86 +++++++++++++++++++
+ 3 files changed, 153 insertions(+), 5 deletions(-)
+
+diff --git a/core/internal/cc/detection/telemetry.go b/core/internal/cc/detection/telemetry.go
+index 24b483407..c5664abd4 100644
+--- a/core/internal/cc/detection/telemetry.go
++++ b/core/internal/cc/detection/telemetry.go
+@@ -1510,7 +1510,7 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
+ 	seenFiles := map[string]struct{}{}
+ 	for _, row := range files {
+ 		path := row.string("path")
+-		if isSystemImage(path) {
++		if isSystemImage(path) && !isWritableWindowsPath(normalizeWindowsPath(path)) {
+ 			continue
+ 		}
+ 		key := strings.ToLower(path)
+@@ -1536,7 +1536,20 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
+ 			}
+ 			indicator = operation
+ 		}
+-		add("medium", "telemetry/file-write", indicator,
++		// Writing an executable into a directory the payload can write is how a
++		// loader stages an image for the OS loader to map: the artifact exists
++		// on disk, so a file-monitoring EDR sees the drop and the load as one
++		// sequence. Scoring it as a plain file touch let a file-drop staging
++		// design pass the gate on its memory findings alone.
++		severity := "medium"
++		if operation != "delete" && isExecutableFileName(path) && isWritableWindowsPath(normalizeWindowsPath(path)) {
++			severity = "high"
++			// Name the staged file: the findings dedupe on rule and indicator,
++			// so a shared operation indicator would keep only the first drop
++			// of a staging design that writes more than one artifact.
++			indicator += " " + moduleBaseName(path)
++		}
++		add(severity, "telemetry/file-write", indicator,
+ 			fmt.Sprintf("payload performed %s on %s", row.string("event"), path))
+ 		if len(seenFiles) >= 5 {
+ 			break
+@@ -1563,7 +1576,10 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
+ 	signalImages := 0
+ 	for _, row := range images {
+ 		image := row.string("image")
+-		if sameWindowsPath(image, payloadImage) || isSystemImage(image) {
++		if sameWindowsPath(image, payloadImage) {
++			continue
++		}
++		if isSystemImage(image) && !isWritableWindowsPath(normalizeWindowsPath(image)) {
+ 			continue
+ 		}
+ 		base := filepath.Base(strings.ReplaceAll(image, `\`, "/"))
+@@ -1583,6 +1599,11 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
+ 		severity := "medium"
+ 		signal := "signal"
+ 		detail := "payload loaded an image from a user-writable path: " + image
++		if isExecutableFileName(image) && isWritableWindowsPath(normalizeWindowsPath(image)) {
++			// An executable mapped from a writable directory is a staged
++			// image, not a support DLL: the load itself is the detection.
++			severity = "high"
++		}
+ 		if !strings.ContainsAny(image, `\/`) {
+ 			detail = fmt.Sprintf("payload loaded module %s by bare name (%s); no system-path image was recorded for it",
+ 				base, firstNonEmpty(row.string("event"), "module inventory"))
+diff --git a/core/internal/cc/detection/telemetry_model.go b/core/internal/cc/detection/telemetry_model.go
+index 53bc585d2..973d68cd9 100644
+--- a/core/internal/cc/detection/telemetry_model.go
++++ b/core/internal/cc/detection/telemetry_model.go
+@@ -343,7 +343,10 @@ func telemetrySignal(event *telemetryEvent, payloadPID int64, payloadImage strin
+ 		}
+ 		return "info"
+ 	case "image", "module":
+-		if event.Image == "" || isSystemImage(event.Image) || sameWindowsPath(event.Image, payloadImage) {
++		if event.Image == "" || sameWindowsPath(event.Image, payloadImage) {
++			return "baseline"
++		}
++		if isSystemImage(event.Image) && !isWritableWindowsPath(normalizeWindowsPath(event.Image)) {
+ 			return "baseline"
+ 		}
+ 		return "signal"
+@@ -368,7 +371,10 @@ func telemetrySignal(event *telemetryEvent, payloadPID int64, payloadImage strin
+ 		if event.Role != "payload" && event.Role != "payload-child" {
+ 			return "noise"
+ 		}
+-		if event.Path == "" || isSystemImage(event.Path) {
++		if event.Path == "" {
++			return "baseline"
++		}
++		if isSystemImage(event.Path) && !isWritableWindowsPath(normalizeWindowsPath(event.Path)) {
+ 			return "baseline"
+ 		}
+ 		return "signal"
+@@ -1118,6 +1124,41 @@ func isSystemImage(path string) bool {
+ 	return false
+ }
+ 
++// isWritableWindowsPath reports whether a normalized Windows path sits in a
++// directory a non-privileged process can write to, so a file created there is
++// the payload's own artifact rather than part of the system image.
++func isWritableWindowsPath(normalized string) bool {
++	for _, prefix := range []string{
++		`\windows\temp\`,
++		`\users\`,
++		`\programdata\`,
++		`\$recycle.bin\`,
++		`\perflogs\`,
++	} {
++		if strings.Contains(normalized, prefix) {
++			// ProgramData\Microsoft\Windows Defender is the scanner's own
++			// install, and a user profile's system32 view is the system.
++			if strings.Contains(normalized, `\programdata\microsoft\windows defender\`) {
++				return false
++			}
++			return true
++		}
++	}
++	return false
++}
++
++// isExecutableFileName reports whether a path names a PE or an ELF-like
++// executable, the artifact a loader stages on disk for the OS loader to map.
++func isExecutableFileName(path string) bool {
++	lower := strings.ToLower(path)
++	for _, suffix := range []string{".dll", ".exe", ".sys", ".scr", ".cpl", ".ocx", ".so", ".elf"} {
++		if strings.HasSuffix(lower, suffix) {
++			return true
++		}
++	}
++	return false
++}
++
+ // isSystemExecutable reports whether an executed image is a normal system
+ // binary. The platform split keeps a Linux payload's /usr/bin exec baseline
+ // while a payload that drops and runs a file in /tmp or /home stays a signal.
+diff --git a/core/internal/cc/detection/telemetry_test.go b/core/internal/cc/detection/telemetry_test.go
+index aa1c9490f..14b4ac26e 100644
+--- a/core/internal/cc/detection/telemetry_test.go
++++ b/core/internal/cc/detection/telemetry_test.go
+@@ -1220,3 +1220,89 @@ func TestDefenderCacheMissIsNotAVerdict(t *testing.T) {
+ 		t.Fatal("a named Defender verdict stopped being a threat")
+ 	}
+ }
++
++// TestStagedImageInTempIsScored pins the loader staging trade: writing an
++// executable into Windows\Temp and mapping it is a file drop plus an image
++// load, not a baseline file touch. Treating the path as system made a
++// file-backed staging design score as pure memory-finding reduction.
++func TestStagedImageInTempIsScored(t *testing.T) {
++	if isSystemImage(`\Device\HarddiskVolume3\Windows\Temp\ckp2F4.dll`) &&
++		!isWritableWindowsPath(normalizeWindowsPath(`\Device\HarddiskVolume3\Windows\Temp\ckp2F4.dll`)) {
++		t.Fatal("a PE in Windows\\Temp still reads as a system image")
++	}
++	if !isExecutableFileName(`\Device\HarddiskVolume3\Windows\Temp\ckp2F4.dll`) {
++		t.Fatal("a staged PE is not recognised as executable")
++	}
++	// A real system image and the scanner's own install stay baseline.
++	if !isSystemImage(`C:\Windows\System32\kernel32.dll`) ||
++		isWritableWindowsPath(normalizeWindowsPath(`C:\Windows\System32\kernel32.dll`)) {
++		t.Fatal("System32 was reclassified as writable")
++	}
++	if isWritableWindowsPath(normalizeWindowsPath(`C:\ProgramData\Microsoft\Windows Defender\platform\x.dll`)) {
++		t.Fatal("the scanner install was reclassified as a payload-writable path")
++	}
++
++	db := openTestTelemetry(t)
++	raw := `[{"type":"process_query","func":"peb","pid":700,"image_path":"C:\\LitterBox\\Uploads\\sc.exe","event_time":134382680109164370},` +
++		`{"type":"etw","event":"ImageLoadInfo","etw_provider_name":"Microsoft-Windows-Kernel-Process","etw_pid":700,"imagename":"\\Device\\HarddiskVolume3\\Windows\\Temp\\ckp2F4.dll","event_time":134382680150000000}]`
++	trace, err := db.Import(context.Background(), []byte(raw), ImportOptions{
++		RunID: "loader_windows-temp01", Module: "loader_windows", ArtifactSHA256: "temp01",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	findings, err := db.Findings(context.Background(), trace.ID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	rules := findingRules(findings)
++	finding, ok := rules["telemetry/user-image"]
++	if !ok {
++		t.Fatalf("a PE loaded from Windows\\Temp produced no finding: %+v", findings)
++	}
++	if finding.Severity != "high" || finding.Signal != "signal" {
++		t.Fatalf("staged image load = %+v, want high signal", finding)
++	}
++}
++
++// TestExecutableDropIsHigh documents the file-write side of the same trade: a
++// PE written to a payload-writable directory is a staged image, so it is priced
++// above a plain file touch.
++func TestExecutableDropIsHigh(t *testing.T) {
++	db := openTestTelemetry(t)
++	raw := `[{"type":"process_query","func":"peb","pid":810,"image_path":"C:\\LitterBox\\Uploads\\sc.exe","event_time":134382680109164370},` +
++		`{"type":"etw","event":"CreateNewFileInfo","etw_provider_name":"Microsoft-Windows-Kernel-File","etw_pid":810,"filename":"\\Device\\HarddiskVolume3\\Windows\\Temp\\ckp9A1.dll","event_time":134382680150000000},` +
++		`{"type":"etw","event":"CreateNewFileInfo","etw_provider_name":"Microsoft-Windows-Kernel-File","etw_pid":810,"filename":"\\Device\\HarddiskVolume3\\Users\\x\\Documents\\notes.txt","event_time":134382680160000000}]`
++	trace, err := db.Import(context.Background(), []byte(raw), ImportOptions{
++		RunID: "loader_windows-drop01", Module: "loader_windows", ArtifactSHA256: "drop01",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	findings, err := db.Findings(context.Background(), trace.ID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var staged, plain *Finding
++	for i := range findings {
++		finding := &findings[i]
++		if finding.Rule != "telemetry/file-write" {
++			continue
++		}
++		switch {
++		case strings.Contains(strings.ToLower(finding.Detail), "ckp9a1.dll"):
++			staged = finding
++		case strings.Contains(strings.ToLower(finding.Detail), "notes.txt"):
++			plain = finding
++		}
++	}
++	if staged == nil || plain == nil {
++		t.Fatalf("file findings = %+v", findings)
++	}
++	if staged.Severity != "high" {
++		t.Fatalf("staged PE drop = %+v, want high", *staged)
++	}
++	if plain.Severity != "medium" {
++		t.Fatalf("plain file write = %+v, want medium", *plain)
++	}
++}
+-- 
+2.52.1
+

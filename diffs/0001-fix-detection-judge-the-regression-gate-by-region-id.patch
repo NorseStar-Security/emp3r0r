@@ -1,0 +1,594 @@
+From bfec4dfa5bc80b93141a9d4d85dce71c24025598 Mon Sep 17 00:00:00 2001
+From: omp <omp@localhost>
+Date: Tue, 8 Dec 2026 19:51:43 +1100
+Subject: [PATCH 1/2] fix(detection): judge the regression gate by region
+ identity
+
+Diff the attributed region identity set (rule, owner, page-rounded size) after the
+sampled score stays inside the noise band: a relabelled or resized region is drift,
+while a region the baseline never had is still a regression. Persist the set in the
+cycle summary so a later cycle compares against it; a summary without one falls back
+to the counts.
+
+Shrink an oversized sandbox result instead of replacing it with a note. A document
+over the persistence bound now keeps its analyzer blocks, so the findings of a noisy
+cycle survive and the planner no longer plans against an empty result.
+
+Treat a Defender cache MISS as a scan outcome rather than a threat verdict.
+---
+ core/internal/cc/detection/evolve.go          | 135 ++++++++++++++----
+ .../cc/detection/evolve_regression_test.go    | 132 +++++++++++++++++
+ core/internal/cc/detection/rawbound_test.go   |  86 +++++++++++
+ core/internal/cc/detection/run.go             |  69 ++++++++-
+ core/internal/cc/detection/telemetry.go       |   6 +-
+ core/internal/cc/detection/telemetry_test.go  |  31 ++++
+ 6 files changed, 427 insertions(+), 32 deletions(-)
+ create mode 100644 core/internal/cc/detection/rawbound_test.go
+
+diff --git a/core/internal/cc/detection/evolve.go b/core/internal/cc/detection/evolve.go
+index b58c7f47a..01add0955 100644
+--- a/core/internal/cc/detection/evolve.go
++++ b/core/internal/cc/detection/evolve.go
+@@ -1260,33 +1260,39 @@ type hygieneFinding struct {
+ }
+ 
+ type cycleSummary struct {
+-	LoopID              string          `json:"loop_id"`
+-	Iteration           int             `json:"iteration"`
+-	Attempt             int             `json:"attempt,omitempty"`
+-	GlobalIteration     int             `json:"global_iteration,omitempty"`
+-	PayloadKey          string          `json:"payload_key"`
+-	PayloadTable        string          `json:"payload_table"`
+-	RunID               string          `json:"run_id"`
+-	SHA256              string          `json:"sha256"`
+-	Score               float64         `json:"score"`
+-	Level               string          `json:"level,omitempty"`
+-	Findings            int             `json:"findings"`
+-	HighFindings        int             `json:"high_findings,omitempty"`
+-	MediumFindings      int             `json:"medium_findings,omitempty"`
+-	StaticFindings      int             `json:"static_findings,omitempty"`
+-	DetectionClassified bool            `json:"detection_classified,omitempty"`
+-	DetectionHigh       int             `json:"detection_high,omitempty"`
+-	DetectionMedium     int             `json:"detection_medium,omitempty"`
+-	HygieneHigh         int             `json:"hygiene_high,omitempty"`
+-	HygieneMedium       int             `json:"hygiene_medium,omitempty"`
+-	HygieneStatic       int             `json:"hygiene_static,omitempty"`
+-	StableTotal         int             `json:"stable_total,omitempty"`
+-	Verdicts            []string        `json:"verdicts,omitempty"`
+-	TraceID             int64           `json:"trace_id,omitempty"`
+-	Events              int             `json:"telemetry_events"`
+-	Telemetry           *TelemetryStats `json:"telemetry,omitempty"`
+-	SourceEdits         int             `json:"source_edits"`
+-	TopFindings         []string        `json:"top_findings,omitempty"`
++	LoopID              string  `json:"loop_id"`
++	Iteration           int     `json:"iteration"`
++	Attempt             int     `json:"attempt,omitempty"`
++	GlobalIteration     int     `json:"global_iteration,omitempty"`
++	PayloadKey          string  `json:"payload_key"`
++	PayloadTable        string  `json:"payload_table"`
++	RunID               string  `json:"run_id"`
++	SHA256              string  `json:"sha256"`
++	Score               float64 `json:"score"`
++	Level               string  `json:"level,omitempty"`
++	Findings            int     `json:"findings"`
++	HighFindings        int     `json:"high_findings,omitempty"`
++	MediumFindings      int     `json:"medium_findings,omitempty"`
++	StaticFindings      int     `json:"static_findings,omitempty"`
++	DetectionClassified bool    `json:"detection_classified,omitempty"`
++	DetectionHigh       int     `json:"detection_high,omitempty"`
++	DetectionMedium     int     `json:"detection_medium,omitempty"`
++	HygieneHigh         int     `json:"hygiene_high,omitempty"`
++	HygieneMedium       int     `json:"hygiene_medium,omitempty"`
++	HygieneStatic       int     `json:"hygiene_static,omitempty"`
++	StableTotal         int     `json:"stable_total,omitempty"`
++
++	// RegionKeys is the identity set of the attributed memory regions the
++	// detection findings named, sorted. The gate diffs it so a relabelled or
++	// resized region is not a regression rather than a count change; a
++	// summary written before identities were persisted carries none.
++	RegionKeys  []string        `json:"region_keys,omitempty"`
++	Verdicts    []string        `json:"verdicts,omitempty"`
++	TraceID     int64           `json:"trace_id,omitempty"`
++	Events      int             `json:"telemetry_events"`
++	Telemetry   *TelemetryStats `json:"telemetry,omitempty"`
++	SourceEdits int             `json:"source_edits"`
++	TopFindings []string        `json:"top_findings,omitempty"`
+ 	// ResidualFindings names the findings with no source location, so the
+ 	// planner does not plan a cycle for a behavior no edit can remove.
+ 	ResidualFindings []string `json:"residual_findings,omitempty"`
+@@ -2240,6 +2246,7 @@ func summarizeCycle(loopID string, iteration int, run Run, feedback Feedback, bu
+ 	summary.DetectionHigh, summary.DetectionMedium = counts.DetectionHigh, counts.DetectionMedium
+ 	summary.HygieneHigh, summary.HygieneMedium = counts.HygieneHigh, counts.HygieneMedium
+ 	summary.HygieneStatic, summary.StableTotal = counts.HygieneStatic, counts.StableTotal
++	summary.RegionKeys = renderedRegionKeys(counts.Keys)
+ 	if run.Telemetry != nil {
+ 		summary.PayloadKey = run.Telemetry.PayloadKey
+ 		summary.PayloadTable = run.Telemetry.PayloadTable
+@@ -2512,6 +2519,12 @@ type findingCounts struct {
+ 	HygieneMedium   int
+ 	HygieneStatic   int
+ 	StableTotal     int
++	// Keys is the identity set (findingKey) of the attributed memory regions
++	// the detection findings name. Two runs of one artifact report the same
++	// region under a different rule, so the gate needs the identity to tell a
++	// relabelled region from a new one. A summary written before identities
++	// were persisted carries none and the gate falls back to the counts.
++	Keys map[string]struct{}
+ }
+ 
+ // countFindings classifies one feedback set. Detection and hygiene are the
+@@ -2549,6 +2562,12 @@ func countFindings(findings []Finding) findingCounts {
+ 		if class != findingContext {
+ 			counts.StableTotal++
+ 		}
++		if class == findingDetection && finding.Owner != "" && finding.RegionSize > 0 {
++			if counts.Keys == nil {
++				counts.Keys = make(map[string]struct{})
++			}
++			counts.Keys[findingKey(finding)] = struct{}{}
++		}
+ 	}
+ 	return counts
+ }
+@@ -2573,7 +2592,9 @@ const findingNoiseBand = 10.0
+ // the verdict count is unchanged does the weighted finding score decide, and
+ // only outside findingNoiseBand, so a material static or hygiene win can
+ // outweigh a medium increase while run-to-run drift cannot decide anything.
+-// Build-random context never decides a regression.
++// Inside the band, a cycle that adds an attributed region identity the
++// baseline never had is still a regression. Build-random context never decides
++// a regression.
+ func findingRegression(previous, current findingCounts) bool {
+ 	if current.HygieneHigh > previous.HygieneHigh || current.DetectionHigh > previous.DetectionHigh {
+ 		return true
+@@ -2591,7 +2612,62 @@ func findingRegression(previous, current findingCounts) bool {
+ 	// The sampled score decides only outside the band. A stable-total
+ 	// tiebreak would defeat it: the total is mostly sampled mediums, so it
+ 	// moves with them and cannot separate drift from an effect.
+-	return sampledFindingScore(previous, current) < -findingNoiseBand
++	if sampledFindingScore(previous, current) < -findingNoiseBand {
++		return true
++	}
++	// Inside the band the region identities decide what the counts cannot: a
++	// cycle that adds a region the baseline did not have is a regression even
++	// when the analyzer above it relabelled or resized others, and one that
++	// only relabels or drops regions while adding none is drift or progress.
++	// A swap (one region replaced by another) is left to the counts above, and
++	// a cycle with no identities on either side falls back to them too.
++	if len(previous.Keys) > 0 && len(current.Keys) > 0 {
++		if added, removed := regionKeyDelta(previous.Keys, current.Keys); added > 0 && removed == 0 {
++			return true
++		}
++	}
++	return false
++}
++
++// keySet turns a persisted identity list back into the gate's set form.
++func keySet(keys []string) map[string]struct{} {
++	if len(keys) == 0 {
++		return nil
++	}
++	set := make(map[string]struct{}, len(keys))
++	for _, key := range keys {
++		set[key] = struct{}{}
++	}
++	return set
++}
++
++// renderedRegionKeys renders an identity set for the cycle summary.
++func renderedRegionKeys(keys map[string]struct{}) []string {
++	if len(keys) == 0 {
++		return nil
++	}
++	out := make([]string, 0, len(keys))
++	for key := range keys {
++		out = append(out, key)
++	}
++	sort.Strings(out)
++	return out
++}
++
++// regionKeyDelta counts the identities current has that previous lacked and
++// the identities previous had that current lost.
++func regionKeyDelta(previous, current map[string]struct{}) (added, removed int) {
++	for key := range current {
++		if _, ok := previous[key]; !ok {
++			added++
++		}
++	}
++	for key := range previous {
++		if _, ok := current[key]; !ok {
++			removed++
++		}
++	}
++	return added, removed
+ }
+ 
+ // deterministicFindingScore weights the counts a rebuild decides: a static
+@@ -2791,6 +2867,7 @@ func countsFromSummary(summary cycleSummary, total int) findingCounts {
+ 		counts.HygieneMedium = summary.HygieneMedium
+ 		counts.HygieneStatic = summary.HygieneStatic
+ 		counts.StableTotal = summary.StableTotal
++		counts.Keys = keySet(summary.RegionKeys)
+ 		return counts
+ 	}
+ 	// Older summaries have no class split. Treat their high/medium/static
+diff --git a/core/internal/cc/detection/evolve_regression_test.go b/core/internal/cc/detection/evolve_regression_test.go
+index 6e88033af..632ce0de5 100644
+--- a/core/internal/cc/detection/evolve_regression_test.go
++++ b/core/internal/cc/detection/evolve_regression_test.go
+@@ -552,3 +552,135 @@ func TestRegionSizeClassRoundsToPages(t *testing.T) {
+ 		t.Fatalf("zero size = 0x%x", got)
+ 	}
+ }
++
++// TestGateKeepsRelabelledRegion pins the cycle 26/27 shape: the same producer
++// region was reported by one analyzer as modified code and the medium count
++// moved by one inside the band. A relabelled region is not a regression.
++func TestGateKeepsRelabelledRegion(t *testing.T) {
++	previous := findingCounts{
++		High: 1, Medium: 7, Static: 2, Total: 16,
++		DetectionHigh: 1, DetectionMedium: 7, HygieneMedium: 3, HygieneStatic: 2,
++		StableTotal: 16,
++		Keys:        keySet([]string{"moneta/modified-code|producer inner PICO|0x66000"}),
++	}
++	current := findingCounts{
++		High: 1, Medium: 8, Static: 2, Total: 17,
++		DetectionHigh: 1, DetectionMedium: 8, HygieneMedium: 3, HygieneStatic: 2,
++		StableTotal: 17,
++		Keys:        keySet([]string{"moneta/modified-code|loader outer PICO|0x65000"}),
++	}
++	if findingRegression(previous, current) {
++		t.Fatal("a relabelled and resized region was judged on the count drift it caused")
++	}
++}
++
++// TestGateTreatsNewRegionAsRegression keeps the identity check from making the
++// gate blind: a region the baseline never had is a regression even when the
++// weighted score moved by less than the noise band.
++func TestGateTreatsNewRegionAsRegression(t *testing.T) {
++	previous := findingCounts{
++		High: 1, Medium: 7, Static: 2, Total: 16,
++		DetectionHigh: 1, DetectionMedium: 7, HygieneMedium: 3, HygieneStatic: 2,
++		StableTotal: 16,
++		Keys:        keySet([]string{"moneta/abnormal-mapped-executable-memory|loader outer PICO|0x64000"}),
++	}
++	current := findingCounts{
++		High: 1, Medium: 8, Static: 2, Total: 17,
++		DetectionHigh: 1, DetectionMedium: 8, HygieneMedium: 3, HygieneStatic: 2,
++		StableTotal: 17,
++		Keys: keySet([]string{
++			"moneta/abnormal-mapped-executable-memory|loader outer PICO|0x64000",
++			"moneta/modified-code|producer inner PICO|0x66000",
++		}),
++	}
++	if !findingRegression(previous, current) {
++		t.Fatal("a new attributed region was accepted as drift")
++	}
++}
++
++// TestGateSwappedRegionFallsBackToCounts keeps a swap from being decided by
++// identity alone: replacing two regions with one is left to the weighted score.
++func TestGateSwappedRegionFallsBackToCounts(t *testing.T) {
++	previous := findingCounts{
++		DetectionMedium: 7, HygieneMedium: 3, StableTotal: 12,
++		Keys: keySet([]string{
++			"moneta/abnormal-mapped-executable-memory|loader outer PICO|0x64000",
++			"patriot/private-executable-memory|loader outer PICO|0x64000",
++		}),
++	}
++	current := findingCounts{
++		DetectionMedium: 13, HygieneMedium: 3, StableTotal: 16,
++		Keys: keySet([]string{
++			"moneta/abnormal-mapped-executable-memory|loader outer PICO|0x65000",
++		}),
++	}
++	if !findingRegression(previous, current) {
++		t.Fatal("a swap with six more mediums exceeded the band and must regress")
++	}
++	// The same swap with two fewer mediums is progress, not a regression.
++	better := current
++	better.DetectionMedium = 5
++	if findingRegression(previous, better) {
++		t.Fatal("a swap with fewer mediums was a regression")
++	}
++}
++
++// TestSummaryCarriesRegionKeys checks the identity set survives the summary,
++// which is the only path the gate reads a past cycle through.
++func TestSummaryCarriesRegionKeys(t *testing.T) {
++	findings := []Finding{
++		{
++			Stage: StageDynamic, Severity: "medium", Rule: "moneta/modified-code",
++			Indicator: "0x1c100000:0x66000", RegionBase: "1c100000", RegionSize: 0x66000, Owner: "producer inner PICO",
++		},
++		{
++			Stage: StageDynamic, Severity: "medium", Rule: "patriot/private-exec",
++			Indicator: "0x1c900000:0x65000", RegionBase: "1c900000", RegionSize: 0x65000, Owner: "loader outer PICO",
++		},
++		// Unattributed evidence has no stable identity and must not enter the
++		// set, or its base address would churn the gate on every run.
++		{Stage: StageDynamic, Severity: "medium", Rule: "hsb/callstack", Indicator: "thread 1234"},
++	}
++	summary := cycleSummary{}
++	counts := countFindings(findings)
++	summary.RegionKeys = renderedRegionKeys(counts.Keys)
++	want := []string{
++		"moneta/modified-code|producer inner PICO|0x66000",
++		"patriot/private-exec|loader outer PICO|0x65000",
++	}
++	if len(summary.RegionKeys) != len(want) {
++		t.Fatalf("region keys = %v, want %v", summary.RegionKeys, want)
++	}
++	for i, key := range want {
++		if summary.RegionKeys[i] != key {
++			t.Fatalf("region keys[%d] = %q, want %q", i, summary.RegionKeys[i], key)
++		}
++	}
++	if !summary.DetectionClassified {
++		summary.DetectionClassified = true
++	}
++	restored := countsFromSummary(summary, len(findings))
++	if len(restored.Keys) != len(want) {
++		t.Fatalf("restored keys = %v", restored.Keys)
++	}
++	if !findingRegression(
++		findingCounts{DetectionMedium: 6, Keys: keySet([]string{want[0]})},
++		restored,
++	) {
++		t.Fatal("a summary-carried region added on top of the baseline was not a regression")
++	}
++}
++
++// TestGateWithoutIdentitiesKeepsCountBehaviour keeps a resumed loop from an
++// older summary working: no persisted identities means the counts decide.
++func TestGateWithoutIdentitiesKeepsCountBehaviour(t *testing.T) {
++	previous := findingCounts{DetectionMedium: 7, StableTotal: 10}
++	current := findingCounts{DetectionMedium: 8, StableTotal: 11}
++	if findingRegression(previous, current) {
++		t.Fatal("a one-medium drift without identities was a regression")
++	}
++	current.DetectionMedium = 13
++	if !findingRegression(previous, current) {
++		t.Fatal("a six-medium drift without identities was not a regression")
++	}
++}
+diff --git a/core/internal/cc/detection/rawbound_test.go b/core/internal/cc/detection/rawbound_test.go
+new file mode 100644
+index 000000000..5f19b65b6
+--- /dev/null
++++ b/core/internal/cc/detection/rawbound_test.go
+@@ -0,0 +1,86 @@
++package detection
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++)
++
++// TestTrimRawKeepsAnalyzerFindings pins the cycle 20 failure: a dynamic result
++// over the persistence bound was replaced with a note, so every analyzer
++// finding of that cycle disappeared from the feedback.
++func TestTrimRawKeepsAnalyzerFindings(t *testing.T) {
++	padding := strings.Repeat("e", 4096)
++	noise := make([]any, 2000)
++	for i := range noise {
++		noise[i] = map[string]any{
++			"timestamp": "2026-12-08T00:00:00Z",
++			"provider":  "Microsoft-Windows-Kernel-Memory",
++			"message":   padding,
++			"data":      map[string]any{"raw": padding},
++		}
++	}
++	raw, err := json.Marshal(map[string]any{
++		"moneta": map[string]any{"findings": map[string]any{
++			"memory_regions": []any{map[string]any{
++				"base":        "0x1c910000",
++				"size":        0x65000,
++				"state":       "MEM_PRIVATE",
++				"description": "modified code",
++			}},
++		}},
++		"hsb":    map[string]any{"findings": map[string]any{"findings": []any{}}},
++		"rededr": map[string]any{"events": noise},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(raw) <= maxStageResultBytes {
++		t.Fatalf("fixture is %d bytes, want over the %d bound", len(raw), maxStageResultBytes)
++	}
++
++	trimmed := trimRaw(raw)
++	if len(trimmed) > maxStageResultBytes {
++		t.Fatalf("trimmed result is %d bytes, still over the bound", len(trimmed))
++	}
++	findings := parseDynamicResults(trimmed)
++	found := false
++	for _, finding := range findings {
++		if finding.Rule == "moneta/modified-code" && finding.RegionSize == 0x65000 &&
++			finding.RegionBase == "1c910000" {
++			found = true
++		}
++	}
++	if !found {
++		t.Fatalf("trimRaw dropped the analyzer findings: %+v", findings)
++	}
++}
++
++// TestTrimRawLeavesSmallResultsAlone keeps the bound from touching a result
++// that already fits.
++func TestTrimRawLeavesSmallResultsAlone(t *testing.T) {
++	raw := json.RawMessage(`{"moneta":{"findings":{"findings":[]}}}`)
++	if got := trimRaw(raw); string(got) != string(raw) {
++		t.Fatalf("small result was rewritten: %s", got)
++	}
++}
++
++// TestTrimRawNotesUnparseable keeps the note for a document that cannot be
++// decoded, so a pathological result still cannot be persisted whole.
++func TestTrimRawNotesUnparseable(t *testing.T) {
++	raw := make([]byte, maxStageResultBytes+1)
++	for i := range raw {
++		raw[i] = 'x'
++	}
++	trimmed := trimRaw(raw)
++	if len(trimmed) > 1024 {
++		t.Fatalf("unparseable result was persisted: %d bytes", len(trimmed))
++	}
++	var note map[string]any
++	if err := json.Unmarshal(trimmed, &note); err != nil {
++		t.Fatalf("note is not JSON: %v", err)
++	}
++	if note["truncated"] != true || int(note["original_bytes"].(float64)) != len(raw) {
++		t.Fatalf("note = %v", note)
++	}
++}
+diff --git a/core/internal/cc/detection/run.go b/core/internal/cc/detection/run.go
+index e15bcccd9..2ba128161 100644
+--- a/core/internal/cc/detection/run.go
++++ b/core/internal/cc/detection/run.go
+@@ -317,14 +317,79 @@ func stageSelected(stage Stage, opts RunOptions) bool {
+ 	return false
+ }
+ 
+-// trimRaw bounds a sandbox result before it is persisted.
++// rawLimits bounds one tightening pass over an oversized sandbox result.
++type rawLimits struct {
++	maxString int
++	maxArray  int
++	maxDepth  int
++}
++
++// trimRaw bounds a sandbox result before it is persisted. A document over the
++// bound is walked and its oversized strings and lists are shortened, so the
++// analyzer blocks keep their shape and their findings still parse back. Only a
++// document that stays oversized under the tightest limits is replaced with a
++// note: replacing every oversized document with a note discarded the findings
++// of every noisy cycle, and the planner then planned against an empty result.
+ func trimRaw(raw json.RawMessage) json.RawMessage {
+ 	if len(raw) <= maxStageResultBytes {
+ 		return raw
+ 	}
++	var decoded any
++	if json.Unmarshal(raw, &decoded) != nil {
++		return truncatedRawNote(len(raw))
++	}
++	for _, limits := range []rawLimits{
++		{maxString: 1024, maxArray: 256, maxDepth: 24},
++		{maxString: 256, maxArray: 64, maxDepth: 16},
++		{maxString: 64, maxArray: 16, maxDepth: 8},
++	} {
++		shrunk, err := json.Marshal(shrinkJSON(decoded, limits, 0))
++		if err == nil && len(shrunk) <= maxStageResultBytes {
++			return shrunk
++		}
++	}
++	return truncatedRawNote(len(raw))
++}
++
++// rawTruncationMarker stands in for a subtree a shrink pass cut off.
++const rawTruncationMarker = "[truncated]"
++
++// shrinkJSON rebuilds a decoded sandbox result with every string and list
++// bounded. It never mutates the decoded original, so each tightening pass
++// starts from the complete document.
++func shrinkJSON(value any, limits rawLimits, depth int) any {
++	switch typed := value.(type) {
++	case map[string]any:
++		if depth >= limits.maxDepth {
++			// Keep the key with a marker instead of dropping the whole
++			// subtree: an analyzer block that exists but is marked truncated
++			// is still evidence that the analyzer ran.
++			return rawTruncationMarker
++		}
++		out := make(map[string]any, len(typed))
++		for key, child := range typed {
++			out[key] = shrinkJSON(child, limits, depth+1)
++		}
++		return out
++	case []any:
++		if len(typed) > limits.maxArray {
++			typed = typed[:limits.maxArray]
++		}
++		out := make([]any, len(typed))
++		for i, child := range typed {
++			out[i] = shrinkJSON(child, limits, depth+1)
++		}
++		return out
++	case string:
++		return clipUTF8(typed, limits.maxString)
++	}
++	return value
++}
++
++func truncatedRawNote(size int) json.RawMessage {
+ 	replacement, _ := json.Marshal(map[string]any{
+ 		"truncated":      true,
+-		"original_bytes": len(raw),
++		"original_bytes": size,
+ 		"note":           "sandbox result exceeded the persistence bound",
+ 	})
+ 	return replacement
+diff --git a/core/internal/cc/detection/telemetry.go b/core/internal/cc/detection/telemetry.go
+index 121798c7d..24b483407 100644
+--- a/core/internal/cc/detection/telemetry.go
++++ b/core/internal/cc/detection/telemetry.go
+@@ -2142,9 +2142,13 @@ func defenderSummaryIsThreat(event map[string]any) bool {
+ 	return !ignoredDefenderVerdict(jsonString(event["verdict"]))
+ }
+ 
++// ignoredDefenderVerdict reports whether a RedEdr summary verdict names no
++// detection. Antimalware's cache lookup reports "HIT" when it matched a cached
++// threat and "MISS" when it matched nothing, so a MISS is a scan outcome, not a
++// verdict: lifting it would count an unscanned artifact as a detection.
+ func ignoredDefenderVerdict(verdict string) bool {
+ 	switch strings.ToLower(strings.TrimSpace(verdict)) {
+-	case "", "null", "none", "n/a", "unsupported", "false", "0":
++	case "", "null", "none", "n/a", "unsupported", "false", "0", "miss":
+ 		return true
+ 	}
+ 	return false
+diff --git a/core/internal/cc/detection/telemetry_test.go b/core/internal/cc/detection/telemetry_test.go
+index 2591bb6b1..aa1c9490f 100644
+--- a/core/internal/cc/detection/telemetry_test.go
++++ b/core/internal/cc/detection/telemetry_test.go
+@@ -1189,3 +1189,34 @@ func TestTelemetryUnattributedETWTIIsEvidence(t *testing.T) {
+ 		t.Fatalf("feedback dropped unattributed evidence: %+v", feedback.Findings)
+ 	}
+ }
++
++// TestDefenderCacheMissIsNotAVerdict pins the cycle 20 defender finding: the
++// antimalware engine's cache lookup reported MISS, the summary set is_threat,
++// and the loop counted a scan that found nothing as a real detection.
++func TestDefenderCacheMissIsNotAVerdict(t *testing.T) {
++	miss := map[string]any{
++		"event":       "Cache CacheLookup",
++		"verdict":     "MISS",
++		"provider":    "antimalware_engine",
++		"scan_target": `C:\LitterBox\Uploads\agent.exe`,
++	}
++	if defenderSummaryIsThreat(miss) {
++		t.Fatal("a Defender cache MISS was lifted as a threat verdict")
++	}
++	hit := map[string]any{
++		"event":    "Cache CacheLookup",
++		"verdict":  "HIT",
++		"provider": "antimalware_engine",
++	}
++	if !defenderSummaryIsThreat(hit) {
++		t.Fatal("a Defender cache HIT stopped being a verdict")
++	}
++	named := map[string]any{
++		"event":    "Malware Detection",
++		"verdict":  "Behavior:Win32/MalExcl.C",
++		"provider": "antimalware_engine",
++	}
++	if !defenderSummaryIsThreat(named) {
++		t.Fatal("a named Defender verdict stopped being a threat")
++	}
++}
+-- 
+2.52.1
+
